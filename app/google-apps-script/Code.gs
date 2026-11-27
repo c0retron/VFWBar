@@ -154,6 +154,12 @@ var DOW_ = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 var CAT_ORDER_ = ['Beer', 'Liquor', 'Wine', 'Soda', 'Food'];
 var MONEY_FMT_ = '$#,##0'; // whole dollars everywhere; chart labels inherit this
 var CHART_ROWS_ = 18;      // rows reserved under a table for one 340px-tall chart
+var BLUE_ = '#4285F4';
+var CASH_COLOR_ = '#34A853', CARD_COLOR_ = '#9AA0A6';
+// Category colors are Google's default chart palette in table order. The pie
+// chart can't be recolored per slice through the API, so the category line
+// chart uses the same order to match it.
+var PALETTE_ = ['#4285F4', '#EA4335', '#FBBC04', '#34A853', '#FF6D01', '#46BDC6', '#7BAAF7', '#F07B72'];
 
 // Run this once from the editor after pasting in the new code, so Google asks
 // for the extra permissions the report needs (send email, create/export a
@@ -249,7 +255,8 @@ function sendReport_(monthKey, recipients) {
     '  Card: ' + money_(h.card) + '\n' +
     '  On the book: ' + money_(h.book) + '\n' +
     'Cash share of payments received: ' + (h.cashPct == null ? '—' : Math.round(h.cashPct * 100) + '%') + '\n' +
-    'Days open: ' + h.daysOpen + '\n\n' +
+    'Days open: ' + h.daysOpen + '\n' +
+    'Year to date sales: ' + money_(h.ytd) + '\n\n' +
     'Full report attached (Excel): monthly and daily sales, cash vs. card over the last 12 months, sales by category, and the top 25 products.\n';
   MailApp.sendEmail({ to: to.join(','), subject: 'VFW Canteen sales — ' + monthName_(monthKey), body: body, attachments: [r.blob], name: 'VFW Canteen POS' });
   PropertiesService.getScriptProperties().setProperty('reportSent_' + monthKey, new Date().toISOString());
@@ -279,6 +286,10 @@ function buildReport_(monthKey) {
   var cashPct = function (s) { return s.inCash + s.inCard > 0 ? s.inCash / (s.inCash + s.inCard) : null; };
   var cur = ms[monthKey];
   var daysOpen = Object.keys(cur.dates).length;
+  var year = monthKey.slice(0, 4);
+  var ytd = days.reduce(function (a, d) {
+    return d.iso.slice(0, 4) === year && d.iso.slice(0, 7) <= monthKey ? a + d.cash + d.card + d.book : a;
+  }, 0);
 
   var ss = SpreadsheetApp.create('VFW Canteen report ' + monthKey);
   var ssId = ss.getId();
@@ -288,21 +299,23 @@ function buildReport_(monthKey) {
     sum.setName('Summary');
     sum.getRange('A1').setValue('VFW Post 9624 Canteen — Sales report, ' + monthName_(monthKey)).setFontSize(14).setFontWeight('bold');
     sum.getRange('A2').setValue('Sales = cash + card + put on the book. Comps are not counted as sales. Cash share = cash ÷ (cash + card) of payments received, including book pay-downs.').setFontStyle('italic');
-    var head = [
-      ['Total sales', cur.sales], ['Cash sales', cur.cash], ['Card sales', cur.card], ['Put on the book', cur.book],
-      ['Comps given (not in sales)', cur.comps], ['Days open', daysOpen], ['Average per day open', daysOpen ? cur.sales / daysOpen : 0],
-      ['Cash share of payments', cashPct(cur) == null ? '' : cashPct(cur)],
+    var head = [ // [label, value, number format]
+      ['Total sales', cur.sales, MONEY_FMT_], ['Cash sales', cur.cash, MONEY_FMT_], ['Card sales', cur.card, MONEY_FMT_],
+      ['Put on the book', cur.book, MONEY_FMT_], ['Comps given (not in sales)', cur.comps, MONEY_FMT_],
+      ['YTD sales (Jan–' + MONTHS_[Number(monthKey.slice(5, 7)) - 1].slice(0, 3) + ' ' + year + ')', ytd, MONEY_FMT_],
+      ['Days open', daysOpen, '0'], ['Average per day open', daysOpen ? cur.sales / daysOpen : 0, MONEY_FMT_],
+      ['Cash share of payments', cashPct(cur) == null ? '' : cashPct(cur), '0%'],
     ];
-    sum.getRange(4, 1, head.length, 2).setValues(head);
+    sum.getRange(4, 1, head.length, 2).setValues(head.map(function (h) { return [h[0], h[1]]; }));
     sum.getRange(4, 1, head.length, 1).setFontWeight('bold');
-    sum.getRange(4, 2, 5, 1).setNumberFormat(MONEY_FMT_);
-    sum.getRange(10, 2).setNumberFormat(MONEY_FMT_);
-    sum.getRange(11, 2).setNumberFormat('0%');
+    sum.getRange(4, 2, head.length, 1).setNumberFormats(head.map(function (h) { return [h[2]]; }));
 
-    var mRow = 14; // header row (1-based) of the 12-month table
+    var mRow = 4 + head.length + 2; // header row (1-based) of the 12-month table
+    // Months with no payments stay blank (not 0%) so the cash/card lines show a
+    // gap instead of diving to zero.
     var mRows = [['Month', 'Sales', 'Cash', 'Card', 'On the book', 'Cash %', 'Card %']].concat(months.map(function (k) {
       var s = ms[k], p = cashPct(s);
-      return [monthShort_(k), s.sales, s.cash, s.card, s.book, p == null ? 0 : p, p == null ? 0 : 1 - p];
+      return [monthShort_(k), s.sales, s.cash, s.card, s.book, p == null ? '' : p, p == null ? '' : 1 - p];
     }));
     sum.getRange(mRow - 1, 1).setValue('Last 12 months').setFontWeight('bold');
     sum.getRange(mRow, 1, mRows.length, 7).setValues(mRows);
@@ -341,7 +354,18 @@ function buildReport_(monthKey) {
       var p = byProd[x.product] || (byProd[x.product] = { name: x.product, cat: x.cat, qty: 0, rev: 0 });
       p.qty += x.qty; p.rev += rev;
     });
-    var cats = Object.keys(byCat).sort(function (a, b) {
+    // Category sales per month over the same 12 months as the Summary tab.
+    var catMonth = {}, catSeen = {};
+    sales.forEach(function (x) {
+      var k = x.iso.slice(0, 7);
+      if (x.comp || !ms[k]) return;
+      catSeen[x.cat] = true;
+      var m = catMonth[k] || (catMonth[k] = {});
+      m[x.cat] = (m[x.cat] || 0) + x.qty * x.price;
+    });
+    // Every category from the 12 months, even if this month had none, so the
+    // pie and the line chart list categories in the same order (same colors).
+    var cats = Object.keys(catSeen).sort(function (a, b) {
       var ia = CAT_ORDER_.indexOf(a), ib = CAT_ORDER_.indexOf(b);
       return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
     });
@@ -349,7 +373,8 @@ function buildReport_(monthKey) {
     prod.getRange('A2').setValue('Paid items only (comps excluded).').setFontStyle('italic');
     var cRow = 4;
     var cRows = [['Category', 'Items sold', 'Sales', '% of sales']].concat(cats.map(function (k) {
-      return [k, byCat[k].qty, byCat[k].rev, totalRev > 0 ? byCat[k].rev / totalRev : 0];
+      var c = byCat[k] || { qty: 0, rev: 0 };
+      return [k, c.qty, c.rev, totalRev > 0 ? c.rev / totalRev : 0];
     }));
     cRows.push(['Total', inMonth.reduce(function (a, x) { return a + x.qty; }, 0), totalRev, totalRev > 0 ? 1 : 0]);
     prod.getRange(cRow, 1, cRows.length, 4).setValues(cRows);
@@ -358,7 +383,19 @@ function buildReport_(monthKey) {
     prod.getRange(cRow + 1, 3, cRows.length - 1, 1).setNumberFormat(MONEY_FMT_);
     prod.getRange(cRow + 1, 4, cRows.length - 1, 1).setNumberFormat('0%');
 
-    var tRow = cRow + cRows.length + 3;
+    var trRow = cRow + cRows.length + 3; // 12-month category table header
+    var trRows = [['Month'].concat(cats)].concat(months.map(function (k) {
+      return [monthShort_(k)].concat(cats.map(function (c) { return (catMonth[k] && catMonth[k][c]) || 0; }));
+    }));
+    prod.getRange(trRow - 1, 1).setValue('Sales by category — last 12 months').setFontWeight('bold');
+    if (cats.length) {
+      prod.getRange(trRow, 1, trRows.length, cats.length + 1).setValues(trRows);
+      prod.getRange(trRow, 1, 1, cats.length + 1).setFontWeight('bold');
+      prod.getRange(trRow + 1, 2, 12, cats.length).setNumberFormat(MONEY_FMT_);
+    }
+    var trChartRow = trRow + trRows.length + 1; // 0-based anchor: one blank row under the table
+
+    var tRow = trChartRow + CHART_ROWS_ + 3;
     var top = Object.keys(byProd).map(function (k) { return byProd[k]; })
       .sort(function (a, b) { return b.qty - a.qty || b.rev - a.rev; }).slice(0, 25);
     var tRows = [['Rank', 'Product', 'Category', 'Qty sold', 'Sales']].concat(top.map(function (p, i) { return [i + 1, p.name, p.cat, p.qty, p.rev]; }));
@@ -366,23 +403,31 @@ function buildReport_(monthKey) {
     prod.getRange(tRow, 1, tRows.length, 5).setValues(tRows);
     prod.getRange(tRow, 1, 1, 5).setFontWeight('bold');
     if (top.length) prod.getRange(tRow + 1, 5, top.length, 1).setNumberFormat(MONEY_FMT_);
-    prod.autoResizeColumns(1, 5);
+    prod.autoResizeColumns(1, Math.max(5, cats.length + 1));
     SpreadsheetApp.flush();
 
     // ---- Charts ----
     var sId = sum.getSheetId(), pId = prod.getSheetId();
     var col = function (sheetId, r0, n, c) { return { sheetId: sheetId, startRowIndex: r0 - 1, endRowIndex: r0 - 1 + n, startColumnIndex: c - 1, endColumnIndex: c }; };
     var requests = [
-      columnChart_(sId, 'Monthly sales — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 2)], { labels: true, anchorRow: mChartRow, anchorCol: 0 }),
-      columnChart_(sId, 'Cash vs. card share of payments — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 6), col(sId, mRow, 13, 7)], { labels: true, stacked: 'PERCENT_STACKED', legend: 'BOTTOM_LEGEND', anchorRow: cashChartRow, anchorCol: 0 }),
-      columnChart_(sId, 'Daily sales — ' + monthName_(monthKey), col(sId, dRow, nDays + 1, 1), [col(sId, dRow, nDays + 1, 2)], { anchorRow: dRow + nDays + 1, anchorCol: 0 }),
+      chart_(sId, { type: 'COLUMN', title: 'Monthly sales — last 12 months', domain: col(sId, mRow, 13, 1), anchorRow: mChartRow,
+        series: [{ range: col(sId, mRow, 13, 2), color: BLUE_, label: 'OUTSIDE_END' }] }),
+      chart_(sId, { type: 'LINE', title: 'Cash vs. card share of payments — last 12 months', domain: col(sId, mRow, 13, 1), anchorRow: cashChartRow,
+        legend: 'BOTTOM_LEGEND', percentAxis: true,
+        series: [{ range: col(sId, mRow, 13, 6), color: CASH_COLOR_, label: 'ABOVE' }, { range: col(sId, mRow, 13, 7), color: CARD_COLOR_, label: 'BELOW' }] }),
+      chart_(sId, { type: 'COLUMN', title: 'Daily sales — ' + monthName_(monthKey), domain: col(sId, dRow, nDays + 1, 1), anchorRow: dRow + nDays + 1,
+        series: [{ range: col(sId, dRow, nDays + 1, 2), color: BLUE_ }] }),
     ];
     if (cats.length) {
+      // Pie sits to the right of the category table (column H), clear of the
+      // 12-month table below it even with 6 categories.
       requests.push({ addChart: { chart: {
         spec: { title: 'Sales by category — ' + monthName_(monthKey), pieChart: { legendPosition: 'RIGHT_LEGEND', domain: { sourceRange: { sources: [col(pId, cRow + 1, cats.length, 1)] } }, series: { sourceRange: { sources: [col(pId, cRow + 1, cats.length, 3)] } } } },
-        position: { overlayPosition: { anchorCell: { sheetId: pId, rowIndex: 2, columnIndex: 6 }, widthPixels: 520, heightPixels: 320 } },
+        position: { overlayPosition: { anchorCell: { sheetId: pId, rowIndex: 2, columnIndex: 7 }, widthPixels: 520, heightPixels: 320 } },
       } } });
-      requests.push(columnChart_(pId, 'Sales by category — ' + monthName_(monthKey), col(pId, cRow, cats.length + 1, 1), [col(pId, cRow, cats.length + 1, 3)], { labels: true, anchorRow: 20, anchorCol: 6, width: 520 }));
+      requests.push(chart_(pId, { type: 'LINE', title: 'Sales by category — last 12 months', domain: col(pId, trRow, 13, 1), anchorRow: trChartRow,
+        legend: 'RIGHT_LEGEND',
+        series: cats.map(function (c, i) { return { range: col(pId, trRow, 13, i + 2), color: PALETTE_[i % PALETTE_.length] }; }) }));
     }
     Sheets.Spreadsheets.batchUpdate({ requests: requests }, ssId);
     SpreadsheetApp.flush();
@@ -393,33 +438,41 @@ function buildReport_(monthKey) {
     if (resp.getResponseCode() !== 200) throw new Error('Excel export failed (HTTP ' + resp.getResponseCode() + ')');
     return {
       blob: resp.getBlob().setName('VFW-Canteen-Sales-' + monthKey + '.xlsx'),
-      headline: { sales: cur.sales, cash: cur.cash, card: cur.card, book: cur.book, cashPct: cashPct(cur), daysOpen: daysOpen },
+      headline: { sales: cur.sales, cash: cur.cash, card: cur.card, book: cur.book, cashPct: cashPct(cur), daysOpen: daysOpen, ytd: ytd },
     };
   } finally {
     DriveApp.getFileById(ssId).setTrashed(true);
   }
 }
 
-// Ranges include their header row (headerCount: 1), which names the series.
-// Percent-stacked charts read the 0-1 values as shares, and their labels
-// show those cells' % formatting.
-function columnChart_(sheetId, title, domain, series, o) {
+// Column or line chart. Ranges include their header row (headerCount: 1),
+// which names the series; value labels take the source cells' number format.
+// o: { type, title, domain, series: [{ range, color, label }], anchorRow,
+//      anchorCol?, legend?, percentAxis? (fixes the axis at 0-100%), width? }
+function chart_(sheetId, o) {
+  var valueAxis = { position: 'LEFT_AXIS' };
+  if (o.percentAxis) valueAxis.viewWindowOptions = { viewWindowMode: 'EXPLICIT', viewWindowMin: 0, viewWindowMax: 1 };
   return { addChart: { chart: {
     spec: {
-      title: title,
+      title: o.title,
       basicChart: {
-        chartType: 'COLUMN', headerCount: 1,
+        chartType: o.type, headerCount: 1,
         legendPosition: o.legend || 'NO_LEGEND',
-        stackedType: o.stacked || 'NOT_STACKED',
-        axis: [{ position: 'BOTTOM_AXIS' }, { position: 'LEFT_AXIS' }],
-        domains: [{ domain: { sourceRange: { sources: [domain] } } }],
-        series: series.map(function (s) {
-          var out = { series: { sourceRange: { sources: [s] } }, targetAxis: 'LEFT_AXIS' };
-          if (o.labels) out.dataLabel = { type: 'DATA', placement: o.stacked ? 'CENTER' : 'OUTSIDE_END' };
+        axis: [{ position: 'BOTTOM_AXIS' }, valueAxis],
+        domains: [{ domain: { sourceRange: { sources: [o.domain] } } }],
+        series: o.series.map(function (s) {
+          var out = { series: { sourceRange: { sources: [s.range] } }, targetAxis: 'LEFT_AXIS' };
+          if (s.color) out.colorStyle = { rgbColor: rgb_(s.color) };
+          if (s.label) out.dataLabel = { type: 'DATA', placement: s.label };
+          if (o.type === 'LINE') out.pointStyle = { shape: 'CIRCLE', size: 5 };
           return out;
         }),
       },
     },
-    position: { overlayPosition: { anchorCell: { sheetId: sheetId, rowIndex: o.anchorRow, columnIndex: o.anchorCol }, widthPixels: o.width || 760, heightPixels: 340 } },
+    position: { overlayPosition: { anchorCell: { sheetId: sheetId, rowIndex: o.anchorRow, columnIndex: o.anchorCol || 0 }, widthPixels: o.width || 760, heightPixels: 340 } },
   } } };
+}
+
+function rgb_(hex) {
+  return { red: parseInt(hex.slice(1, 3), 16) / 255, green: parseInt(hex.slice(3, 5), 16) / 255, blue: parseInt(hex.slice(5, 7), 16) / 255 };
 }
