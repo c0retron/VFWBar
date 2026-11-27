@@ -60,6 +60,10 @@ function sheet_(name, headers) {
     sh.appendRow(headers);
   } else if (sh.getLastRow() === 0) {
     sh.appendRow(headers);
+  } else if (sh.getLastColumn() < headers.length) {
+    // New columns only ever get appended, so the existing header row is a
+    // prefix of `headers` -- fill in the labels for the new trailing ones.
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
   }
   return sh;
 }
@@ -83,8 +87,9 @@ function writeDay_(summary) {
   // Appending 'Card tips' at the end rather than inserting it earlier in the
   // list -- safe for a sheet that already has rows from before this column
   // existed (new rows just get one more trailing value; nothing shifts).
-  var co = sheet_('Close-out', ['Day', 'Date', 'DateISO', 'Cash sales', 'Card sales', 'Book sales', 'Comps', 'Book pay-downs (cash)', 'Book pay-downs (card)', 'Counted', 'Over/short', 'Deposit', 'Till kept', 'Card batch total', 'Card tips paid out']);
-  co.appendRow([summary.d, summary.dateLabel, summary.dayIso, summary.cash, summary.card, summary.book, summary.comps, summary.bookPayCash, summary.bookPayCard, summary.counted, summary.over, summary.deposit, summary.till, summary.cardBatch, summary.cardTips || 0]);
+  var co = sheet_('Close-out', ['Day', 'Date', 'DateISO', 'Cash sales', 'Card sales', 'Book sales', 'Comps', 'Book pay-downs (cash)', 'Book pay-downs (card)', 'Counted', 'Over/short', 'Deposit', 'Till kept', 'Card batch total', 'Card tips paid out', 'Till at start', 'Tips paid (bills)', 'Book credit used']);
+  co.appendRow([summary.d, summary.dateLabel, summary.dayIso, summary.cash, summary.card, summary.book, summary.comps, summary.bookPayCash, summary.bookPayCard, summary.counted, summary.over, summary.deposit, summary.till, summary.cardBatch, summary.cardTips || 0,
+    summary.openingTill != null ? summary.openingTill : '', summary.tipPaid != null ? summary.tipPaid : '', summary.creditUsed || 0]);
 
   var sales = sheet_('Sales', ['Day', 'Hour', 'Product', 'Category', 'Customer', 'Qty', 'Price', 'Payment']);
   (summary.salesRows || []).forEach(function (r) {

@@ -96,6 +96,9 @@ export async function printTabReceipt(tab) {
   });
   out += line(W) + '\n';
   out += BOLD_ON + row(W, 'TOTAL', money(tab.total)) + BOLD_OFF + '\n';
+  if (tab.bookAdj < 0) out += row(W, 'Book credit used', money(tab.bookAdj)) + '\n';
+  if (tab.bookAdj > 0) out += row(W, 'Book balance paid', money(tab.bookAdj)) + '\n';
+  if (tab.bookAdj) out += BOLD_ON + row(W, 'AMOUNT PAID', money(tab.due)) + BOLD_OFF + '\n';
   out += row(W, 'Paid by', tab.methodLabel) + '\n';
   if (tab.tip > 0) out += row(W, 'Tip', money(tab.tip)) + '\n';
   if (tab.change != null) out += row(W, 'Change', money(tab.change)) + '\n';
@@ -106,7 +109,8 @@ export async function printTabReceipt(tab) {
 // summary: the object built in doCloseDay(); closedTabs: db.closedTabs
 // snapshot taken before closeDay() resets it; denoms/countedBills/keepBills:
 // same shape as the Close-out screen's bill counter and deposit plan.
-export async function printDaySummary(summary, closedTabs, denoms, countedBills, keepBills) {
+export async function printDaySummary(summary, closedTabs, denoms, countedBills, keepBills, tipBills) {
+  tipBills = tipBills || {};
   const cfg = loadConfig(); const W = cfg.width || 32;
   let out = header(W) + BOLD_ON + 'CLOSE-OUT SUMMARY\n' + BOLD_OFF + SIZE_MED;
   out += summary.dateLabel + '\n' + line(W) + '\n';
@@ -116,10 +120,13 @@ export async function printDaySummary(summary, closedTabs, denoms, countedBills,
   out += row(W, 'Comps given', money(summary.comps)) + '\n';
   out += row(W, 'Book pay-downs (cash)', money(summary.bookPayCash)) + '\n';
   out += row(W, 'Book pay-downs (card)', money(summary.bookPayCard)) + '\n';
-  out += row(W, 'Card tips paid out', money(summary.cardTips || 0)) + '\n';
+  if (summary.creditUsed > 0) out += row(W, 'Book credit used', money(-summary.creditUsed)) + '\n';
+  out += row(W, 'Card tips', money(summary.cardTips || 0)) + '\n';
   out += line(W) + '\n';
+  if (summary.openingTill != null) out += row(W, 'Till at start', money(summary.openingTill)) + '\n';
   out += row(W, 'Drawer counted', money(summary.counted)) + '\n';
   out += row(W, summary.over >= 0 ? 'Over' : 'Short', money(Math.abs(summary.over))) + '\n';
+  if (summary.tipPaid > 0) out += row(W, 'Tips to bartender', money(-summary.tipPaid)) + '\n';
   out += BOLD_ON + row(W, 'Till kept', money(summary.till)) + BOLD_OFF + '\n';
   // BIG_OFF resets the printer's size register to normal (it's the same
   // command as SIZE_MED/SIZE_NORMAL, just a different value) -- re-apply
@@ -132,12 +139,22 @@ export async function printDaySummary(summary, closedTabs, denoms, countedBills,
       const methodLabel = ct.method === 'cash' ? 'Cash' : ct.method === 'card' ? 'Card' : 'Book';
       out += row(W, ct.name, money(ct.total)) + '\n';
       out += '  ' + methodLabel + (ct.tip > 0 ? ', tip ' + money(ct.tip) : '') + '\n';
+      if (ct.bookAdj < 0) out += '  book credit used ' + money(-ct.bookAdj) + '\n';
+      if (ct.bookAdj > 0) out += '  + book balance paid ' + money(ct.bookAdj) + '\n';
+    });
+  }
+
+  if (summary.tipPaid > 0) {
+    out += '\n' + BOLD_ON + 'TIPS TO BARTENDER -- BILLS' + BOLD_OFF + '\n' + line(W) + '\n';
+    denoms.forEach((dn) => {
+      const tp = tipBills[dn] || 0;
+      if (tp > 0) out += row(W, '$' + dn + ' bills', 'x' + tp) + '\n';
     });
   }
 
   out += '\n' + BOLD_ON + 'DEPOSIT -- BILLS' + BOLD_OFF + '\n' + line(W) + '\n';
   denoms.forEach((dn) => {
-    const dep = (countedBills[dn] || 0) - (keepBills[dn] || 0);
+    const dep = (countedBills[dn] || 0) - (keepBills[dn] || 0) - (tipBills[dn] || 0);
     if (dep > 0) out += row(W, '$' + dn + ' bills', 'x' + dep) + '\n';
   });
   out += '\n' + BOLD_ON + "TOMORROW'S DRAWER -- BILLS" + BOLD_OFF + '\n' + line(W) + '\n';

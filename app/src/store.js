@@ -35,7 +35,7 @@ class PosStore {
     this.state = reactive({
       view: 'tabs', activeTabId: null, dlg: null, cat: 'All', salesCust: 'all',
       startName: '', tender: null, tenderCustom: '', payMethod: 'cash',
-      bookMethod: 'cash', bookAmount: '', bookNote: '', ep: null, tip: 0, tipCustom: '', printReceipt: false,
+      bookMethod: 'cash', bookAmount: '', bookNote: '', ep: null, tip: 0, tipCustom: '', printReceipt: false, bookApply: false,
       bills: { 1: 0, 5: 0, 10: 0, 20: 0, 50: 0, 100: 0 },
     });
     this.db = reactive(this.load());
@@ -80,6 +80,8 @@ class PosStore {
     // history doesn't dump that whole history onto the first manifest print.
     if (db.lastRestockCount == null) db.lastRestockCount = db.sales.length;
     if (!db.dayDates) db.dayDates = {};
+    // What today's drawer actually opened with = the last close's till kept.
+    if (db.openingTill === undefined) db.openingTill = db.days && db.days.length ? db.days[db.days.length - 1].till : null;
   }
 
   save() { try { localStorage.setItem(KEY, JSON.stringify(this.db)); } catch (e) { /* storage full/unavailable */ } }
@@ -239,7 +241,9 @@ class PosStore {
 
   lastDrinkOf(t) { return [...t.items].reverse().find((i) => !i.covered && !i.comp) || null; }
 
-  settleTab(t, method, tendered, tip) {
+  // bookAdj: <0 = that much of the customer's book credit used toward this
+  // tab; >0 = their book debt paid off along with the tab (same method).
+  settleTab(t, method, tendered, tip, bookAdj) {
     const now = new Date(); const h = Math.min(Math.max(now.getHours(), 12), 23);
     this.mut((db) => {
       if (method === 'card' && tip > 0) db.cardTips = Math.round(((db.cardTips || 0) + tip) * 100) / 100;
@@ -265,6 +269,17 @@ class PosStore {
         const amt = this.tabTotal(t) + roundCharge;
         if (amt > 0) c.ledger.push({ ts: Date.now(), kind: 'charge', amount: Math.round(amt * 100) / 100, note: 'Bar tab' });
       }
+      const adj = method !== 'book' && t.custId ? Math.round((bookAdj || 0) * 100) / 100 : 0;
+      if (adj !== 0) {
+        const c = db.customers.find((x) => x.id === t.custId);
+        if (adj < 0) {
+          c.ledger.push({ ts: Date.now(), kind: 'charge', amount: -adj, note: 'Tab paid from book credit' });
+          db.todayBookPays.push({ custId: c.id, name: c.name, amount: -adj, method, creditUsed: true });
+        } else {
+          c.ledger.push({ ts: Date.now(), kind: 'payment', amount: adj, method, note: 'Paid down at tab close' });
+          db.todayBookPays.push({ custId: c.id, name: c.name, amount: adj, method });
+        }
+      }
       // Once a tab closes it's gone from db.tabs entirely -- only its
       // individual sales rows survive, with no record of which tab they came
       // from. Snapshot it here so "today's tabs" (see openTabsOverview) can
@@ -274,14 +289,14 @@ class PosStore {
       const givenOutN = roundCharge > 0 && last ? Math.round(roundCharge / last.price) : 0;
       db.closedTabs.push({
         id: t.id, name: t.name, custId: t.custId, closedAt: Date.now(), method,
-        tip: method === 'card' ? tip : 0,
+        tip: method === 'card' ? tip : 0, bookAdj: adj,
         total: Math.round((this.tabTotal(t) + roundCharge) * 100) / 100,
         items: t.items.map((i) => ({ name: i.name, qty: i.qty, price: i.price, comp: !!i.comp, covered: !!i.covered, roundFrom: i.roundFrom || null })),
         roundNote: givenOutN > 0 ? givenOutN + ' × ' + last.name + ' (round)' : '',
       });
       db.tabs = db.tabs.filter((x) => x.id !== t.id);
     });
-    Object.assign(this.state, { activeTabId: null, dlg: null, tender: null, tenderCustom: '', tip: 0, tipCustom: '' });
+    Object.assign(this.state, { activeTabId: null, dlg: null, tender: null, tenderCustom: '', tip: 0, tipCustom: '', bookApply: false });
   }
 
   closeDay(summary) {
@@ -316,6 +331,7 @@ class PosStore {
       db.dayNumber++;
       db.todayBookPays = [];
       db.cardTips = 0;
+      db.openingTill = summary.till;
       db.guestSeq = 1;
       db.closedTabs = [];
       if (db.sales.length > 6000) db.sales = db.sales.filter((x) => x.d > db.dayNumber - 120);
@@ -477,6 +493,7 @@ class PosStore {
       db.guestSeq = 1;
       db.days = [];
       db.shoppingLists = shoppingLists;
+      db.openingTill = null;
       db.dayDates = {};
       oldDays.forEach((oldD) => { db.dayDates[dayMap[oldD]] = dayDate[oldD]; });
       db.lastRestockCount = sales.length;
@@ -603,7 +620,7 @@ function renderVals() {
       detTotal: fmt(store.tabTotal(activeTab)),
       detHasComp: compVal > 0, detCompNote: fmt(compVal) + ' comped (tracked at full value)',
       backToTabs: () => set({ activeTabId: null }),
-      openCloseDialog: () => set({ dlg: { kind: 'close' }, payMethod: 'cash', tender: null, tenderCustom: '', tip: 0, tipCustom: '', printReceipt: false }),
+      openCloseDialog: () => set({ dlg: { kind: 'close' }, payMethod: 'cash', tender: null, tenderCustom: '', tip: 0, tipCustom: '', printReceipt: false, bookApply: false }),
       openRound: () => set({ dlg: { kind: 'round', counts: db.tabs.reduce((a, t) => { a[t.id] = 1; return a; }, {}) } }),
     };
     const usualProds = c ? store.usualsFor(c.id) : [];
@@ -709,24 +726,37 @@ function renderVals() {
   const bookSales = sum(todaySales.filter((x) => x.pay === 'book'), val);
   const compValTotal = sum(todaySales.filter((x) => x.pay === 'comp'), val);
   const bp = db.todayBookPays || [];
-  const bookPayCash = sum(bp.filter((x) => x.method === 'cash'), (x) => x.amount);
-  const bookPayCard = sum(bp.filter((x) => x.method === 'card'), (x) => x.amount);
+  const bookPayCash = sum(bp.filter((x) => x.method === 'cash' && !x.creditUsed), (x) => x.amount);
+  const bookPayCard = sum(bp.filter((x) => x.method === 'card' && !x.creditUsed), (x) => x.amount);
+  // Book credit used toward a tab: the tab's full price is in cash/card sales,
+  // but that much never actually came in on that method.
+  const creditUsedCash = sum(bp.filter((x) => x.method === 'cash' && x.creditUsed), (x) => x.amount);
+  const creditUsedCard = sum(bp.filter((x) => x.method === 'card' && x.creditUsed), (x) => x.amount);
+  const creditUsed = creditUsedCash + creditUsedCard;
   const cardTips = db.cardTips || 0;
-  // Card tips get paid out to the bartender in cash from the drawer at
-  // close-out (the money itself came in on the card reader, not into the
-  // till) -- expected drawer cash needs to come down by that amount too, or
-  // a legitimate tip payout would show up as an unexplained "short."
-  const expected = store.till() + cashSales + bookPayCash - cardTips;
+  // The drawer is counted with the bartender's card-tip cash still in it; the
+  // plan below pulls the tips out as bills, so they come off the deposit
+  // rather than the expected count. (Previously tips came off "expected"
+  // only, so a drawer counted before paying tips out read as "over" and the
+  // tips landed in the bank deposit.)
+  const tipPayout = Math.round(cardTips);
+  // The reader's batch includes tips (they're charged on the card with the tab).
+  const cardBatch = cardSales - creditUsedCard + bookPayCard + cardTips;
+  // What the drawer actually started with (last close's till kept), not the
+  // Admin target -- those differ whenever the bills couldn't hit the target
+  // exactly or the target was changed, and the gap showed up as over/short.
+  const openingTill = db.openingTill != null ? db.openingTill : store.till();
+  const expected = openingTill + cashSales + bookPayCash - creditUsedCash;
   const coRows = [
     { label: 'Cash sales', amt: fmt(cashSales), col: 'inherit', wt: '500' },
     { label: 'Card sales', amt: fmt(cardSales), col: 'inherit', wt: '500' },
     { label: 'On the books today', amt: fmt(bookSales), col: 'inherit', wt: '500' },
     { label: 'Book pay-downs · cash in drawer', amt: fmt(bookPayCash), col: 'var(--color-neutral-600)', wt: '400' },
     { label: 'Book pay-downs · card', amt: fmt(bookPayCard), col: 'var(--color-neutral-600)', wt: '400' },
+  ].concat(creditUsed > 0 ? [{ label: 'Book credit applied to tabs', amt: fmt(-creditUsed), col: 'var(--color-neutral-600)', wt: '400' }] : []).concat([
     { label: 'Comps given (full value)', amt: fmt(compValTotal), col: 'var(--color-neutral-600)', wt: '400' },
-    { label: 'Till change (start of day)', amt: fmt(store.till()), col: 'var(--color-neutral-600)', wt: '400' },
-    { label: 'Card tips (cash out to bartender)', amt: fmt(-cardTips), col: 'var(--color-neutral-600)', wt: '400' },
-  ];
+    { label: 'Till at start of day', amt: fmt(openingTill), col: 'var(--color-neutral-600)', wt: '400' },
+  ]);
   const denoms = [100, 50, 20, 10, 5, 1];
   const billRows = denoms.map((dn) => ({
     label: '$' + dn, count: S.bills[dn] === 0 ? '' : String(S.bills[dn]), rowTotal: fmt(dn * S.bills[dn]),
@@ -738,12 +768,24 @@ function renderVals() {
   const over = counted - expected;
   const overLabel = counted === 0 ? 'not counted' : Math.abs(over) < 0.005 ? 'balanced' : over > 0 ? 'over ' + fmt(over) : 'short ' + fmt(-over);
   const overStyle = counted === 0 ? 'border:1px solid var(--color-divider);color:var(--color-neutral-600)' : Math.abs(over) < 0.005 ? 'background:var(--color-accent);color:var(--color-bg)' : 'border:1px solid var(--color-accent);color:var(--color-accent-700)';
-  const plan = store.depositPlan(S.bills, store.till());
-  const depRows = denoms.map((dn) => { const k = plan.keep[dn] || 0; const dep = (S.bills[dn] || 0) - k; return { label: '$' + dn, keep: k ? k + ' × $' + dn : '—', dep: dep ? dep + ' × $' + dn : '—' }; });
+  // Hold back till + tips together, then split that into till (keeps the
+  // small bills for change) and tips (gets the bigger ones). Everything else
+  // is the deposit.
+  const tillTarget = store.till();
+  const heldPlan = store.depositPlan(S.bills, tillTarget + tipPayout);
+  const plan = tipPayout > 0 ? store.depositPlan(heldPlan.keep, tillTarget) : heldPlan;
+  const tipBills = {};
+  denoms.forEach((dn) => { tipBills[dn] = (heldPlan.keep[dn] || 0) - (plan.keep[dn] || 0); });
+  const cnt = (n, dn) => (n ? n + ' × $' + dn : '—');
+  const depRows = denoms.map((dn) => { const k = plan.keep[dn] || 0; const tp = tipBills[dn] || 0; const dep = (S.bills[dn] || 0) - k - tp; return { label: '$' + dn, keep: cnt(k, dn), tip: cnt(tp, dn), dep: cnt(dep, dn) }; });
   const keepTotal = store.sumBills(plan.keep);
-  const depTotal = counted - keepTotal;
-  const hasDepNote = counted > 0 && Math.abs(keepTotal - store.till()) > 0.005;
-  const depositNote = keepTotal < store.till() ? "Can't make " + fmt(store.till()) + ' exactly from these bills — till kept is ' + fmt(keepTotal) + '. Keep smaller bills back tomorrow.' : 'Nearest the drawer can get to ' + fmt(store.till()) + ' is ' + fmt(keepTotal) + '.';
+  const tipTotal = store.sumBills(tipBills);
+  const depTotal = counted - keepTotal - tipTotal;
+  const depNotes = [];
+  if (counted > 0 && Math.abs(keepTotal - tillTarget) > 0.005) depNotes.push(keepTotal < tillTarget ? "Can't make " + fmt(tillTarget) + ' exactly from these bills — till kept is ' + fmt(keepTotal) + '. Keep smaller bills back tomorrow.' : 'Nearest the drawer can get to ' + fmt(tillTarget) + ' is ' + fmt(keepTotal) + '.');
+  if (counted > 0 && tipPayout > 0 && Math.abs(tipTotal - tipPayout) > 0.005) depNotes.push("Can't make the " + fmt(tipPayout) + ' tip payout exactly from these bills — paying ' + fmt(tipTotal) + '. Make change from the deposit if needed.');
+  const hasDepNote = depNotes.length > 0;
+  const depositNote = depNotes.join(' ');
   const openNames = openTabs.map((t) => t.name).join(', ');
   const canClose = openTabs.length === 0 && counted > 0;
   const closeDayHint = openTabs.length > 0 ? 'Settle open tabs first: ' + openNames : counted === 0 ? 'Count the drawer to unlock' : 'Logs the day and starts day ' + (DN + 1);
@@ -752,15 +794,17 @@ function renderVals() {
     const summary = {
       d: DN, dateLabel: new Date(store.date(DN)).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }),
       cash: cashSales, card: cardSales, book: bookSales, comps: compValTotal, bookPayCash, bookPayCard,
-      counted, over, deposit: depTotal, till: keepTotal, cardBatch: cardSales + bookPayCard, cardTips,
+      counted, over, deposit: depTotal, till: keepTotal, cardBatch, cardTips,
+      tipPaid: tipTotal, openingTill, creditUsed,
     };
     // closeDay() wipes db.closedTabs for the next day -- snapshot it first so
     // the day-summary receipt can list who closed out and how they paid.
     const closedTabsSnapshot = db.closedTabs.slice();
     const countedBillsSnapshot = Object.assign({}, S.bills);
     const keepBillsSnapshot = Object.assign({}, plan.keep);
+    const tipBillsSnapshot = Object.assign({}, tipBills);
     store.closeDay(summary);
-    printDaySummary(summary, closedTabsSnapshot, denoms, countedBillsSnapshot, keepBillsSnapshot).catch(() => {});
+    printDaySummary(summary, closedTabsSnapshot, denoms, countedBillsSnapshot, keepBillsSnapshot, tipBillsSnapshot).catch(() => {});
     printDrawerBills(denoms, keepBillsSnapshot, keepTotal, summary.dateLabel).catch(() => {});
   };
   const itemsListFor = (items) => (items || []).map((i) => {
@@ -850,25 +894,37 @@ function renderVals() {
     const lastDrink = store.lastDrinkOf(activeTab);
     const roundCharge = givenOut && lastDrink ? givenOut * lastDrink.price : 0;
     const total = store.tabTotal(activeTab) + roundCharge;
-    const tenderVals = []; [Math.ceil(total), Math.ceil(total / 5) * 5, Math.ceil(total / 10) * 10, Math.ceil(total / 20) * 20].forEach((v) => { if (v >= total && !tenderVals.includes(v)) tenderVals.push(v); });
+    const bal = c ? Math.round(store.bookBal(c) * 100) / 100 : 0;
+    // Optional: use their book credit toward this tab, or settle their book
+    // debt along with it. Not offered for "The Book" itself -- charging the
+    // book already nets against whatever's there.
+    const hasBookOpt = !!c && Math.abs(bal) >= 0.01 && S.payMethod !== 'book';
+    const bookAdj = hasBookOpt && S.bookApply ? (bal < 0 ? -Math.min(-bal, total) : bal) : 0;
+    const due = Math.round((total + bookAdj) * 100) / 100;
+    const tenderVals = []; [Math.ceil(due), Math.ceil(due / 5) * 5, Math.ceil(due / 10) * 10, Math.ceil(due / 20) * 20].forEach((v) => { if (v >= due && v > 0 && !tenderVals.includes(v)) tenderVals.push(v); });
     const tender = S.tenderCustom !== '' ? Number(S.tenderCustom) : S.tender;
-    const bal = c ? store.bookBal(c) : 0;
     const tip = S.tipCustom !== '' ? Math.max(Number(S.tipCustom) || 0, 0) : S.tip;
     const tipVals = [1, 2, 3, 5];
     Object.assign(dlgVals, {
       tipBtns: [{ label: 'No tip', v: 0 }].concat(tipVals.map((v) => ({ label: '$' + v, v }))).map((o) => ({ label: o.label, bc: S.tipCustom === '' && S.tip === o.v ? 'var(--color-accent)' : 'var(--color-divider)', pick: () => set({ tip: o.v, tipCustom: '' }) })),
       tipCustom: S.tipCustom, onTipCustom: (e) => set({ tipCustom: e.target.value }),
-      cardChargeLabel: fmt(total + tip),
+      cardChargeLabel: fmt(due + tip),
       dlgTabName: activeTab.name, dlgTotal: fmt(total),
+      hasBookOpt, bookApply: S.bookApply, onBookApply: (e) => set({ bookApply: e.target.checked, tender: null, tenderCustom: '' }),
+      bookOptLabel: !hasBookOpt ? '' : bal < 0
+        ? 'Use book credit (' + fmt(-bal) + ' available) — takes ' + fmt(Math.min(-bal, total)) + ' off this tab'
+        : 'Also pay off book balance (' + fmt(bal) + ' owed)',
+      hasDueLine: bookAdj !== 0, dueLabel: fmt(due),
+      dueNote: bookAdj < 0 ? 'Tab ' + fmt(total) + ' − ' + fmt(-bookAdj) + ' book credit' + (-bal > -bookAdj ? ' (' + fmt(-bal + bookAdj) + ' credit left)' : '') : bookAdj > 0 ? 'Tab ' + fmt(total) + ' + ' + fmt(bookAdj) + ' book balance' : '',
       dlgItemsSummary: activeTab.items.reduce((a, i) => a + i.qty, 0) + ' items' + (roundCharge > 0 ? ' + ' + givenOut + ' ' + STAR_SVG + ' round' : ''),
       payOpts: methods.map((m) => ({ label: m[1], on: S.payMethod === m[0], pick: () => set({ payMethod: m[0] }) })),
       payCash: S.payMethod === 'cash', payCard: S.payMethod === 'card', payBook: S.payMethod === 'book',
       tenderBtns: tenderVals.map((v) => ({ label: '$' + v, bc: S.tender === v && S.tenderCustom === '' ? 'var(--color-accent)' : 'var(--color-divider)', pick: () => set({ tender: v, tenderCustom: '' }) })),
       tenderCustom: S.tenderCustom, onTenderCustom: (e) => set({ tenderCustom: e.target.value }),
-      changeLabel: tender != null && tender >= total ? fmt(tender - total) : '—',
+      changeLabel: tender != null && tender >= due ? fmt(tender - due) : '—',
       bookPreview: c ? 'Puts ' + fmt(total) + ' on ' + c.name + "'s page. New balance: " + fmt(bal + total) + '.' : '',
-      confirmCloseDisabled: S.payMethod === 'cash' && tender != null && tender < total,
-      confirmCloseLabel: S.payMethod === 'cash' ? 'Take cash' : S.payMethod === 'card' ? 'Card done' : 'On the book',
+      confirmCloseDisabled: S.payMethod === 'cash' && tender != null && tender < due,
+      confirmCloseLabel: S.payMethod !== 'book' && due < 0.005 ? 'Paid from credit' : S.payMethod === 'cash' ? 'Take cash' : S.payMethod === 'card' ? 'Card done' : 'On the book',
       printReceipt: S.printReceipt, onPrintReceipt: (e) => set({ printReceipt: e.target.checked }),
       confirmClose: () => {
         const method = S.payMethod, cardTip = method === 'card' ? tip : 0;
@@ -881,14 +937,15 @@ function renderVals() {
           qty: i.qty, name: i.name, line: i.comp ? 0 : i.price * i.qty,
           note: i.comp ? 'COMP' : i.forName ? 'for ' + i.forName : '',
         }));
-        store.settleTab(activeTab, method, tender, cardTip);
+        const adj = method === 'book' ? 0 : bookAdj;
+        store.settleTab(activeTab, method, tender, cardTip, adj);
         if (wantsReceipt) {
           printTabReceipt({
             dateLabel: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
             timeLabel: new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
-            name: activeTab.name, items: receiptItems, total,
+            name: activeTab.name, items: receiptItems, total, bookAdj: adj, due: total + adj,
             methodLabel: method === 'cash' ? 'Cash' : method === 'card' ? 'Card' : 'The Book',
-            tip: cardTip, change: method === 'cash' && tender != null ? tender - total : null,
+            tip: cardTip, change: method === 'cash' && tender != null ? tender - due : null,
           }).catch(() => {});
         }
       },
@@ -1071,7 +1128,7 @@ function renderVals() {
         { label: 'Put on the books', val: fmt(sm.book), wt: '400' },
         { label: 'Comps given', val: fmt(sm.comps), wt: '400' },
         { label: 'Drawer counted', val: fmt(sm.counted) + (Math.abs(sm.over) < 0.005 ? ' (balanced)' : sm.over > 0 ? ' (over ' + fmt(sm.over) + ')' : ' (short ' + fmt(-sm.over) + ')'), wt: '400' },
-        { label: 'Card tips paid out to bartender', val: fmt(sm.cardTips || 0), wt: '400' },
+        { label: 'Card tips paid out to bartender', val: fmt(sm.tipPaid != null ? sm.tipPaid : sm.cardTips || 0), wt: '400' },
         { label: 'Till kept for tomorrow', val: fmt(sm.till), wt: '500' },
         { label: 'CASH DEPOSIT', val: fmt(sm.deposit), wt: '700' },
       ],
@@ -1107,8 +1164,8 @@ function renderVals() {
     kpis, dowBars, monthBars, dailyBars, dailyStart: store.fmtDate(store.date(DN - 29)), dailyEnd: 'today',
     catRows, shopRows, custPanel, custPanelTitle, custStats,
     coDate: 'Day ' + DN + ' — ' + new Date(store.date(DN)).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }),
-    coRows, coExpected: fmt(expected), coCardBatch: fmt(cardSales + bookPayCard),
-    hasCardTips: cardTips > 0, coCardTips: fmt(cardTips),
+    coRows, coExpected: fmt(expected), coCardBatch: fmt(cardBatch),
+    hasCardTips: cardTips > 0, coCardTips: fmt(cardTips), hasTipBills: tipPayout > 0, tipTotal: fmt(tipTotal),
     billRows, countedLabel: fmt(counted), overLabel, overStyle,
     tillTargetLabel: fmt(store.till()), depRows, keepTotal: fmt(keepTotal), depTotal: fmt(Math.max(depTotal, 0)),
     hasDepNote, depositNote,

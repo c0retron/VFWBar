@@ -425,6 +425,7 @@ const syncStatusLabel = computed(() => {
           <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
           <div class="card-kicker">Bartender's card tips — pay out in cash</div>
           <div style="font-family:var(--font-heading);font-size:38px;color:var(--color-accent-700)">{{ vm.coCardTips }}</div>
+          <div style="font-size:12px;color:var(--color-neutral-600);text-align:center">Count the drawer first with the tip cash still in it — the deposit plan shows which bills go to the bartender.</div>
         </div>
         <div v-if="vm.hasOpenTabsWarn" class="card blueprint" style="border-color:var(--color-accent)">
           <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
@@ -434,6 +435,7 @@ const syncStatusLabel = computed(() => {
       </div>
       <div style="display:flex;flex-direction:column;gap:var(--space-3)">
         <h6 style="margin:0;color:var(--color-accent-700)">Count the drawer</h6>
+        <div style="font-size:12px;color:var(--color-neutral-600);margin-top:calc(-1 * var(--space-2))">Count every bill in the drawer. Don't pay out tips first.</div>
         <div class="card blueprint">
           <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
           <div style="display:flex;flex-direction:column">
@@ -458,14 +460,15 @@ const syncStatusLabel = computed(() => {
         <h6 style="margin:0;color:var(--color-accent-700)">Deposit plan</h6>
         <div class="card blueprint">
           <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
-          <div class="card-kicker">Keep {{ vm.tillTargetLabel }} till · deposit the rest</div>
+          <div class="card-kicker">Keep {{ vm.tillTargetLabel }} till · <template v-if="vm.hasTipBills">pay tips · </template>deposit the rest</div>
           <table class="table">
-            <thead><tr><th>Bill</th><th style="text-align:right">Keep in till</th><th style="text-align:right">Deposit</th></tr></thead>
+            <thead><tr><th>Bill</th><th style="text-align:right">Keep in till</th><th v-if="vm.hasTipBills" style="text-align:right">Tips</th><th style="text-align:right">Deposit</th></tr></thead>
             <tbody>
-              <tr v-for="(d, i) in vm.depRows" :key="i"><td>{{ d.label }}</td><td style="text-align:right">{{ d.keep }}</td><td style="text-align:right;font-weight:500">{{ d.dep }}</td></tr>
+              <tr v-for="(d, i) in vm.depRows" :key="i"><td>{{ d.label }}</td><td style="text-align:right">{{ d.keep }}</td><td v-if="vm.hasTipBills" style="text-align:right">{{ d.tip }}</td><td style="text-align:right;font-weight:500">{{ d.dep }}</td></tr>
             </tbody>
           </table>
           <div style="display:flex;justify-content:space-between;padding-top:var(--space-1);font-size:14px"><span>Till kept</span><span>{{ vm.keepTotal }}</span></div>
+          <div v-if="vm.hasTipBills" style="display:flex;justify-content:space-between;font-size:14px"><span>Tips to bartender</span><span>{{ vm.tipTotal }}</span></div>
           <div style="display:flex;justify-content:space-between;font-family:var(--font-heading);font-size:22px"><span>Cash deposit</span><span style="color:var(--color-accent-700)">{{ vm.depTotal }}</span></div>
           <div v-if="vm.hasDepNote" style="font-size:12px;color:var(--color-neutral-600)">{{ vm.depositNote }}</div>
         </div>
@@ -561,6 +564,11 @@ const syncStatusLabel = computed(() => {
       <div class="seg" style="display:flex">
         <label v-for="(m, i) in vm.payOpts" :key="i" class="seg-opt" style="flex:1;justify-content:center;min-height:46px"><input type="radio" name="paym" :checked="m.on" @change="m.pick">{{ m.label }}</label>
       </div>
+      <label v-if="vm.hasBookOpt" style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;padding:8px 10px;border:1.5px solid var(--color-accent);border-radius:6px"><input type="checkbox" :checked="vm.bookApply" @change="vm.onBookApply" style="width:18px;height:18px;flex:none">{{ vm.bookOptLabel }}</label>
+      <div v-if="vm.hasDueLine" style="display:flex;justify-content:space-between;align-items:baseline">
+        <span style="font-size:13px;color:var(--color-neutral-600)">{{ vm.dueNote }}</span>
+        <span style="font-family:var(--font-heading);font-size:24px">Due {{ vm.dueLabel }}</span>
+      </div>
       <div v-if="vm.payCash" style="display:flex;flex-direction:column;gap:var(--space-2)">
         <div style="font-size:12px;color:var(--color-neutral-600)">Cash tendered</div>
         <div style="display:flex;gap:var(--space-1);flex-wrap:wrap">
@@ -580,7 +588,7 @@ const syncStatusLabel = computed(() => {
         <div style="display:flex;justify-content:space-between;font-family:var(--font-heading);font-size:22px">
           <span>Charge on reader</span><span>{{ vm.cardChargeLabel }}</span>
         </div>
-        <p class="dialog-body" style="margin:0;font-size:13px;color:var(--color-neutral-600)">Run it, then confirm here. Card tips are paid out to the bartender from the till at close-out.</p>
+        <p class="dialog-body" style="margin:0;font-size:13px;color:var(--color-neutral-600)">Run it, then confirm here. Card tips are paid out to the bartender from the drawer at close-out.</p>
       </div>
       <p v-if="vm.payBook" class="dialog-body" style="margin:0">{{ vm.bookPreview }}</p>
       <p v-if="vm.closeCreditWarn" class="dialog-body" style="margin:0;color:#7a5c12" v-html="vm.closeCreditWarnText"></p>
