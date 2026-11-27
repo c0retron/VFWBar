@@ -35,7 +35,7 @@ class PosStore {
     this.state = reactive({
       view: 'tabs', activeTabId: null, dlg: null, cat: 'All', salesCust: 'all',
       startName: '', tender: null, tenderCustom: '', payMethod: 'cash',
-      bookMethod: 'cash', bookAmount: '', bookNote: '', ep: null, tip: 0, tipCustom: '', printReceipt: false, bookApply: false,
+      bookMethod: 'cash', bookAmount: '', bookNote: '', ep: null, tip: 0, tipCustom: '', printReceipt: false, bookApply: false, bookSearch: '',
       bills: { 1: 0, 5: 0, 10: 0, 20: 0, 50: 0, 100: 0 },
     });
     this.db = reactive(this.load());
@@ -350,7 +350,7 @@ class PosStore {
 
   // Called after 30s idle on any screen besides Tabs or Close-out -- drops
   // whatever dialog/detail view was open and returns to the main tab screen.
-  idleReset() { Object.assign(this.state, { view: 'tabs', activeTabId: null, dlg: null }); }
+  idleReset() { Object.assign(this.state, { view: 'tabs', activeTabId: null, dlg: null, bookSearch: '' }); }
 
   depositPlan(counts, target) {
     // Bounded subset-sum: find the till total actually achievable from the bills
@@ -637,7 +637,13 @@ function renderVals() {
   const catOpts = cats.map((cn) => ({ label: cn, on: S.cat === cn, pick: () => set({ cat: cn }) }));
   const prodBtns = db.products.filter((p) => p.active && (S.cat === 'All' || p.cat === S.cat)).sort((a, b) => a.name.localeCompare(b.name)).map((p) => ({ name: p.name, price: fmt(p.price), add: () => activeTab && store.addItem(activeTab.id, p) }));
 
-  const bookRows = db.customers.map((c) => {
+  // Only people with money on the book by default. Searching looks across
+  // everyone, so a member at $0 can still be found to charge or credit.
+  const bookQuery = S.bookSearch.trim().toLowerCase();
+  const bookCusts = db.customers
+    .filter((c) => (bookQuery ? c.name.toLowerCase().includes(bookQuery) : Math.abs(store.bookBal(c)) >= 0.005))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const bookRows = bookCusts.map((c) => {
     const bal = store.bookBal(c);
     const last = c.ledger.length ? store.fmtDate(c.ledger[c.ledger.length - 1].ts) : '—';
     const balStyle = bal > 0.005 ? 'background:var(--color-accent);color:var(--color-bg);border-color:var(--color-accent);font-size:13px' : bal < -0.005 ? 'border:1px solid var(--color-accent);color:var(--color-accent-700);font-size:13px' : 'border:1px solid var(--color-divider);color:var(--color-neutral-600);font-size:13px';
@@ -1158,6 +1164,8 @@ function renderVals() {
     nameSuggestions, hasNameSuggestions: nameSuggestions.length > 0,
     startGuest: () => { const n = 'Guest ' + db.guestSeq; store.mut((d) => d.guestSeq++); store.startTab(null, n); },
     catOpts, prodBtns, prodBtnH: '64px',
+    bookSearch: S.bookSearch, onBookSearch: (e) => set({ bookSearch: e.target.value }), clearBookSearch: () => set({ bookSearch: '' }),
+    bookEmptyMsg: bookQuery ? 'No one named "' + S.bookSearch.trim() + '".' : 'No one has money on the book.',
     bookRows, bookOwedTotal: fmt(owed), bookOwedSub: owedN + ' members owe', bookCreditTotal: fmt(cred), bookCreditSub: credN + ' members in credit',
     custOptions, salesCust: S.salesCust, onSalesCust: (e) => set({ salesCust: e.target.value }),
     salesScopeLabel: scopeCust === 'all' ? 'whole canteen' : (custOptions.find((o) => o.id === scopeCust) || {}).name,

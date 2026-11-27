@@ -38,6 +38,7 @@ export const syncState = reactive({
   lastSyncAt: null,
   lastError: '',
   pendingCount: 0,
+  reportStatus: '',
 });
 
 function refreshState() {
@@ -49,9 +50,22 @@ function refreshState() {
 export function getConfig() { return loadConfig(); }
 
 export function setConfig(url, secret) {
-  saveConfig({ url: (url || '').trim(), secret: secret || '' });
+  saveConfig(Object.assign(loadConfig(), { url: (url || '').trim(), secret: secret || '' }));
   refreshState();
   processQueue();
+}
+
+// Monthly report recipients ride along on every day sync (the sheet side
+// decides whether that close triggers a month-end report) and on manual sends.
+export function setReportRecipients(list) {
+  saveConfig(Object.assign(loadConfig(), { reportTo: (list || '').trim() }));
+}
+
+export async function sendReport(monthKey) {
+  const cfg = loadConfig();
+  if (!cfg.url) throw new Error('Google Sheets sync is not set up yet');
+  if (!(cfg.reportTo || '').trim()) throw new Error('Add at least one recipient and tap Save first');
+  return postJson_(cfg, { secret: cfg.secret, type: 'report', month: monthKey, reportTo: cfg.reportTo });
 }
 
 export function enqueueDaySync(summary) {
@@ -182,9 +196,16 @@ async function postJson_(cfg, payload) {
     throw new Error('Got a non-JSON response (HTTP ' + res.status + ') — check the Web App URL is correct and deployed with "Execute as: Me" / "Who has access: Anyone". Response started with: ' + text.slice(0, 100));
   }
   if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
 }
 
-async function postDay(cfg, summary) { return postJson_(cfg, { secret: cfg.secret, type: 'day', summary }); }
+async function postDay(cfg, summary) {
+  const data = await postJson_(cfg, { secret: cfg.secret, type: 'day', summary, reportTo: cfg.reportTo || '' });
+  const r = data && data.report;
+  if (r && r.sent) syncState.reportStatus = 'Emailed the ' + r.sent + ' monthly report (' + new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ').';
+  if (r && r.error) syncState.reportStatus = 'Automatic monthly report failed: ' + r.error;
+  return data;
+}
 async function postProducts(cfg, products) { return postJson_(cfg, { secret: cfg.secret, type: 'products', products }); }
 async function postShoppingList(cfg, list) { return postJson_(cfg, { secret: cfg.secret, type: 'shoppingList', list }); }
 

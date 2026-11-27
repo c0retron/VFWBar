@@ -7,7 +7,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { vm, store } from './store.js';
 import { isDark, toggleDark } from './theme.js';
-import { syncState, getConfig, setConfig, retrySync, pullAll, enqueueAllDays, enqueueProductsSync } from './sync.js';
+import { syncState, getConfig, setConfig, retrySync, pullAll, enqueueAllDays, enqueueProductsSync, setReportRecipients, sendReport } from './sync.js';
 import { weather } from './weather.js';
 import { getConfig as getPrinterConfig, setConfig as setPrinterConfig, printerState, testPrint } from './printer.js';
 
@@ -30,6 +30,41 @@ function saveSheetsConfig() { setConfig(sheetsUrl.value, sheetsSecret.value); }
 function syncNow() {
   enqueueProductsSync(store.db.products.map((p) => ({ name: p.name, cat: p.cat, price: p.price, active: p.active })));
   retrySync();
+}
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const reportTo = ref(initialCfg.reportTo || '');
+const reportStatus = ref('');
+const reportSending = ref(false);
+function saveReportTo() {
+  const list = reportTo.value.split(/[\s,;]+/).filter(Boolean);
+  const bad = list.filter((e) => !EMAIL_RE.test(e));
+  if (bad.length) { reportStatus.value = "Doesn't look like an email: " + bad.join(', '); return; }
+  reportTo.value = list.join(', ');
+  setReportRecipients(reportTo.value);
+  reportStatus.value = list.length ? 'Saved — ' + list.length + (list.length === 1 ? ' recipient.' : ' recipients.') : 'Saved — no recipients, so nothing will be sent.';
+}
+const reportMonths = (() => {
+  const d = new Date(store.businessDate(Date.now()));
+  const out = [];
+  for (let i = 0; i < 12; i++) {
+    const x = new Date(d.getFullYear(), d.getMonth() - i, 1);
+    out.push({ key: x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0'), label: x.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }) + (i === 0 ? ' (so far)' : '') });
+  }
+  return out;
+})();
+const reportMonth = ref(reportMonths[0].key);
+async function sendReportNow() {
+  reportSending.value = true;
+  reportStatus.value = 'Building and emailing the report — this can take up to a minute…';
+  try {
+    const res = await sendReport(reportMonth.value);
+    reportStatus.value = 'Sent the ' + reportMonth.value + ' report to ' + (res.sentTo || []).join(', ') + '.';
+  } catch (err) {
+    reportStatus.value = 'Send failed: ' + (err.message || err);
+  } finally {
+    reportSending.value = false;
+  }
 }
 
 const initialPrinterCfg = getPrinterConfig();
@@ -264,9 +299,14 @@ const syncStatusLabel = computed(() => {
   <!-- The Book -->
   <div v-if="vm.viewBook" style="flex:1;min-height:0;display:flex;gap:var(--space-4);padding:var(--space-4)">
     <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:var(--space-3)">
-      <h6 style="margin: 0; color: var(--color-accent-700); font-size: 16px">The book · member accounts</h6>
+      <div style="display:flex;align-items:center;gap:var(--space-2)">
+        <h6 style="margin: 0; color: var(--color-accent-700); font-size: 16px">The book · member accounts</h6>
+        <input class="input" type="search" placeholder="Search all members by name…" :value="vm.bookSearch" @input="vm.onBookSearch" style="margin-left:auto;width:280px;min-height:44px">
+        <button v-if="vm.bookSearch" type="button" class="btn" @click="vm.clearBookSearch" style="min-height:44px">Clear</button>
+      </div>
       <div style="flex:1;min-height:0;overflow-y:auto">
-        <table class="table">
+        <p v-if="!vm.bookRows.length" style="margin:var(--space-3) 0;color:var(--color-neutral-600)">{{ vm.bookEmptyMsg }}</p>
+        <table v-else class="table">
           <thead><tr><th>Member</th><th>Balance</th><th>Last activity</th><th style="text-align:right">Actions</th></tr></thead>
           <tbody>
             <tr v-for="(b, i) in vm.bookRows" :key="i">
@@ -534,6 +574,21 @@ const syncStatusLabel = computed(() => {
         <button type="button" class="btn btn-ghost" @click="doRestore" :disabled="!syncState.configured || restoring" style="min-height:44px">Restore from Google Sheet…</button>
         <div v-if="restoreStatus" style="font-size:12px;color:var(--color-neutral-600)">{{ restoreStatus }}</div>
         <button type="button" class="btn btn-ghost" @click="resendAllDays" :disabled="!syncState.configured" style="min-height:44px;font-size:12px">Re-send all closed days…</button>
+      </div>
+      <div class="card blueprint">
+        <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+        <div class="card-kicker">Monthly sales report (Excel)</div>
+        <p class="card-body" style="margin:0">Emailed automatically when the last day of a month is closed out (or on the next close, if the bar was shut that day). No customer names are included. Needs Google Sheets sync set up.</p>
+        <div class="field"><label>Email to (separate with commas)</label><input class="input" type="email" multiple placeholder="treasurer@example.com, quartermaster@example.com" v-model="reportTo" style="min-height:44px"></div>
+        <button type="button" class="btn" @click="saveReportTo" style="min-height:44px">Save recipients</button>
+        <div class="hr" style="margin:var(--space-1) 0"></div>
+        <div class="field"><label>Send a report now for</label>
+          <select class="input" v-model="reportMonth" style="min-height:44px">
+            <option v-for="m in reportMonths" :key="m.key" :value="m.key">{{ m.label }}</option>
+          </select>
+        </div>
+        <button type="button" class="btn" @click="sendReportNow" :disabled="!syncState.configured || reportSending" style="min-height:44px">{{ reportSending ? 'Sending…' : 'Send report now' }}</button>
+        <div v-if="reportStatus || syncState.reportStatus" style="font-size:12px;color:var(--color-neutral-600)">{{ reportStatus || syncState.reportStatus }}</div>
       </div>
       <div class="card blueprint">
         <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>

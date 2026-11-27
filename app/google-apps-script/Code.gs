@@ -22,7 +22,16 @@ function doPost(e) {
     }
     if (body.type === 'day') {
       writeDay_(body.summary);
-      return json_({ ok: true });
+      // The day is already saved at this point -- a report failure must not
+      // fail the request, or the app would retry and duplicate the day's rows.
+      var report = null;
+      try { report = autoReport_(body.summary, body.reportTo); } catch (err) { report = { error: String(err) }; }
+      return json_({ ok: true, report: report });
+    }
+    if (body.type === 'report') {
+      if (!/^\d{4}-\d{2}$/.test(String(body.month || ''))) return json_({ ok: false, error: 'bad month: ' + body.month });
+      var sentTo = sendReport_(body.month, body.reportTo);
+      return json_({ ok: true, sentTo: sentTo, month: body.month });
     }
     if (body.type === 'products') {
       writeProducts_(body.products);
@@ -91,9 +100,11 @@ function writeDay_(summary) {
   co.appendRow([summary.d, summary.dateLabel, summary.dayIso, summary.cash, summary.card, summary.book, summary.comps, summary.bookPayCash, summary.bookPayCard, summary.counted, summary.over, summary.deposit, summary.till, summary.cardBatch, summary.cardTips || 0,
     summary.openingTill != null ? summary.openingTill : '', summary.tipPaid != null ? summary.tipPaid : '', summary.creditUsed || 0]);
 
-  var sales = sheet_('Sales', ['Day', 'Hour', 'Product', 'Category', 'Customer', 'Qty', 'Price', 'Payment']);
+  // DateISO is per-row so the monthly report never has to guess a sale's date
+  // from its day number (day numbers restart after a restore-from-sheet).
+  var sales = sheet_('Sales', ['Day', 'Hour', 'Product', 'Category', 'Customer', 'Qty', 'Price', 'Payment', 'DateISO']);
   (summary.salesRows || []).forEach(function (r) {
-    sales.appendRow([summary.d, r.hour, r.product, r.category, r.customer, r.qty, r.price, r.pay]);
+    sales.appendRow([summary.d, r.hour, r.product, r.category, r.customer, r.qty, r.price, r.pay, summary.dayIso || '']);
   });
 
   var book = sheet_('Book', ['Day', 'Timestamp', 'Customer', 'Kind', 'Amount', 'Method', 'Note']);
@@ -128,4 +139,280 @@ function writeShoppingList_(list) {
 // access before deploying -- it just confirms which sheet it's bound to.
 function doGet() {
   return json_({ ok: true, boundTo: SpreadsheetApp.getActiveSpreadsheet().getName() });
+}
+
+// ---------------------------------------------------------------------------
+// Monthly sales report (Excel, emailed). Built in a throwaway spreadsheet so
+// the attachment only holds report tabs -- no customer names, no Book tab --
+// then exported as .xlsx and trashed. Charts use the Sheets advanced service
+// (Services → Google Sheets API must be added in the editor; see SETUP.md)
+// because that's the reliable way to get value labels on the bars.
+// ---------------------------------------------------------------------------
+
+var MONTHS_ = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+var DOW_ = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+var CAT_ORDER_ = ['Beer', 'Liquor', 'Wine', 'Soda', 'Food'];
+var MONEY_FMT_ = '$#,##0.00';
+
+// Run this once from the editor after pasting in the new code, so Google asks
+// for the extra permissions the report needs (send email, create/export a
+// spreadsheet). Sends nothing.
+function authorizeReport() {
+  Logger.log('Emails left today: ' + MailApp.getRemainingDailyQuota());
+  Logger.log('Drive OK: ' + DriveApp.getRootFolder().getName());
+  Logger.log('Sheets API service: ' + (typeof Sheets !== 'undefined' ? 'enabled' : 'NOT ENABLED -- add it under Services'));
+  UrlFetchApp.getRequest('https://docs.google.com');
+}
+
+function num_(v) { var n = Number(v); return isNaN(n) ? 0 : n; }
+function tz_() { return SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(); }
+
+// Sheets turns '2026-11-25' into a Date on write, so cells come back as
+// either Dates or strings depending on history -- normalize both.
+function isoOf_(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, tz_(), 'yyyy-MM-dd');
+  var s = String(v || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  var d = new Date(s);
+  return isNaN(d.getTime()) ? '' : Utilities.formatDate(d, tz_(), 'yyyy-MM-dd');
+}
+
+function monthKeys_(endKey, n) {
+  var y = Number(endKey.slice(0, 4)), m = Number(endKey.slice(5, 7)), out = [];
+  for (var i = n - 1; i >= 0; i--) {
+    var mm = m - i, yy = y;
+    while (mm < 1) { mm += 12; yy--; }
+    out.push(yy + '-' + (mm < 10 ? '0' : '') + mm);
+  }
+  return out;
+}
+function monthName_(key) { return MONTHS_[Number(key.slice(5, 7)) - 1] + ' ' + key.slice(0, 4); }
+function monthShort_(key) { return MONTHS_[Number(key.slice(5, 7)) - 1].slice(0, 3) + ' ' + key.slice(0, 4); }
+function daysIn_(key) { return new Date(Number(key.slice(0, 4)), Number(key.slice(5, 7)), 0).getDate(); }
+
+function cleanEmails_(list) {
+  return String(list || '').split(/[\s,;]+/).filter(function (e) { return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e); });
+}
+
+function closeoutDays_() {
+  return readSheet_('Close-out').map(function (r) {
+    return {
+      day: r.Day, iso: isoOf_(r.DateISO) || isoOf_(r.Date),
+      cash: num_(r['Cash sales']), card: num_(r['Card sales']), book: num_(r['Book sales']), comps: num_(r.Comps),
+      payCash: num_(r['Book pay-downs (cash)']), payCard: num_(r['Book pay-downs (card)']),
+    };
+  }).filter(function (d) { return d.iso; });
+}
+
+// Customer column deliberately never read -- the report carries no names.
+function salesRows_(days) {
+  var dateOfDay = {};
+  days.forEach(function (d) { dateOfDay[d.day] = d.iso; });
+  return readSheet_('Sales').map(function (r) {
+    return {
+      iso: isoOf_(r.DateISO) || dateOfDay[r.Day] || '',
+      product: String(r.Product || ''), cat: String(r.Category || '') || 'Other',
+      qty: num_(r.Qty), price: num_(r.Price), comp: String(r.Payment) === 'comp',
+    };
+  });
+}
+
+// Sends the month's report automatically: when the close-out is the last
+// calendar day of the month, or -- in case the bar was closed that day -- on
+// the first close of the next month if that report never went out. Only for
+// fresh closes, so "Re-send all closed days" can't trigger a pile of old reports.
+function autoReport_(summary, recipients) {
+  if (!cleanEmails_(recipients).length) return null;
+  var iso = String((summary && summary.dayIso) || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  var ageDays = (Date.now() - new Date(iso + 'T12:00:00').getTime()) / 864e5;
+  if (ageDays > 4 || ageDays < -2) return null;
+  var key = iso.slice(0, 7);
+  if (Number(iso.slice(8, 10)) === daysIn_(key)) { sendReport_(key, recipients); return { sent: key }; }
+  var prev = monthKeys_(key, 2)[0];
+  if (PropertiesService.getScriptProperties().getProperty('reportSent_' + prev)) return null;
+  if (!closeoutDays_().some(function (d) { return d.iso.slice(0, 7) === prev; })) return null;
+  sendReport_(prev, recipients);
+  return { sent: prev };
+}
+
+function sendReport_(monthKey, recipients) {
+  var to = cleanEmails_(recipients);
+  if (!to.length) throw new Error('No report recipients set -- add them in the app under Admin → Monthly sales report.');
+  var r = buildReport_(monthKey);
+  var h = r.headline;
+  var body = 'VFW Post 9624 Canteen — sales report for ' + monthName_(monthKey) + '\n\n' +
+    'Total sales: ' + money_(h.sales) + '\n' +
+    '  Cash: ' + money_(h.cash) + '\n' +
+    '  Card: ' + money_(h.card) + '\n' +
+    '  On the book: ' + money_(h.book) + '\n' +
+    'Cash share of payments received: ' + (h.cashPct == null ? '—' : Math.round(h.cashPct * 100) + '%') + '\n' +
+    'Days open: ' + h.daysOpen + '\n\n' +
+    'Full report attached (Excel): monthly and daily sales, cash vs. card over the last 12 months, sales by category, and the top 25 products.\n';
+  MailApp.sendEmail({ to: to.join(','), subject: 'VFW Canteen sales — ' + monthName_(monthKey), body: body, attachments: [r.blob], name: 'VFW Canteen POS' });
+  PropertiesService.getScriptProperties().setProperty('reportSent_' + monthKey, new Date().toISOString());
+  return to;
+}
+
+function money_(n) { return '$' + (Math.round(n * 100) / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
+function buildReport_(monthKey) {
+  if (typeof Sheets === 'undefined') throw new Error('The Google Sheets API service is not enabled in Apps Script (Services → + → Google Sheets API). See SETUP.md.');
+  var days = closeoutDays_();
+  var sales = salesRows_(days);
+  var months = monthKeys_(monthKey, 12);
+
+  var ms = {};
+  months.forEach(function (k) { ms[k] = { sales: 0, cash: 0, card: 0, book: 0, comps: 0, inCash: 0, inCard: 0, dates: {} }; });
+  var daily = {};
+  days.forEach(function (d) {
+    var s = ms[d.iso.slice(0, 7)];
+    if (!s) return;
+    var total = d.cash + d.card + d.book;
+    s.sales += total; s.cash += d.cash; s.card += d.card; s.book += d.book; s.comps += d.comps;
+    s.inCash += d.cash + d.payCash; s.inCard += d.card + d.payCard;
+    s.dates[d.iso] = true;
+    if (d.iso.slice(0, 7) === monthKey) daily[d.iso] = (daily[d.iso] || 0) + total;
+  });
+  var cashPct = function (s) { return s.inCash + s.inCard > 0 ? s.inCash / (s.inCash + s.inCard) : null; };
+  var cur = ms[monthKey];
+  var daysOpen = Object.keys(cur.dates).length;
+
+  var ss = SpreadsheetApp.create('VFW Canteen report ' + monthKey);
+  var ssId = ss.getId();
+  try {
+    // ---- Summary tab ----
+    var sum = ss.getSheets()[0];
+    sum.setName('Summary');
+    sum.getRange('A1').setValue('VFW Post 9624 Canteen — Sales report, ' + monthName_(monthKey)).setFontSize(14).setFontWeight('bold');
+    sum.getRange('A2').setValue('Sales = cash + card + put on the book. Comps are not counted as sales. Cash share = cash ÷ (cash + card) of payments received, including book pay-downs.').setFontStyle('italic');
+    var head = [
+      ['Total sales', cur.sales], ['Cash sales', cur.cash], ['Card sales', cur.card], ['Put on the book', cur.book],
+      ['Comps given (not in sales)', cur.comps], ['Days open', daysOpen], ['Average per day open', daysOpen ? cur.sales / daysOpen : 0],
+      ['Cash share of payments', cashPct(cur) == null ? '' : cashPct(cur)],
+    ];
+    sum.getRange(4, 1, head.length, 2).setValues(head);
+    sum.getRange(4, 1, head.length, 1).setFontWeight('bold');
+    sum.getRange(4, 2, 5, 1).setNumberFormat(MONEY_FMT_);
+    sum.getRange(10, 2).setNumberFormat(MONEY_FMT_);
+    sum.getRange(11, 2).setNumberFormat('0%');
+
+    var mRow = 14; // header row (1-based) of the 12-month table
+    var mRows = [['Month', 'Sales', 'Cash', 'Card', 'On the book', 'Cash %', 'Card %']].concat(months.map(function (k) {
+      var s = ms[k], p = cashPct(s);
+      return [monthShort_(k), s.sales, s.cash, s.card, s.book, p == null ? 0 : p, p == null ? 0 : 1 - p];
+    }));
+    sum.getRange(mRow - 1, 1).setValue('Last 12 months').setFontWeight('bold');
+    sum.getRange(mRow, 1, mRows.length, 7).setValues(mRows);
+    sum.getRange(mRow, 1, 1, 7).setFontWeight('bold');
+    sum.getRange(mRow + 1, 2, 12, 4).setNumberFormat(MONEY_FMT_);
+    sum.getRange(mRow + 1, 6, 12, 2).setNumberFormat('0%');
+
+    var dRow = mRow + mRows.length + 3;
+    var nDays = daysIn_(monthKey), dRows = [['Day', 'Sales']];
+    for (var i = 1; i <= nDays; i++) {
+      var iso = monthKey + '-' + (i < 10 ? '0' : '') + i;
+      var dow = DOW_[new Date(Number(monthKey.slice(0, 4)), Number(monthKey.slice(5, 7)) - 1, i).getDay()];
+      dRows.push([dow + ' ' + Number(monthKey.slice(5, 7)) + '/' + i, daily[iso] || 0]);
+    }
+    sum.getRange(dRow - 1, 1).setValue('Daily sales — ' + monthName_(monthKey)).setFontWeight('bold');
+    sum.getRange(dRow, 1, dRows.length, 2).setValues(dRows);
+    sum.getRange(dRow, 1, 1, 2).setFontWeight('bold');
+    sum.getRange(dRow + 1, 2, nDays, 1).setNumberFormat(MONEY_FMT_);
+    sum.autoResizeColumns(1, 7);
+
+    // ---- Products tab ----
+    var prod = ss.insertSheet('Products');
+    var inMonth = sales.filter(function (x) { return x.iso.slice(0, 7) === monthKey && !x.comp; });
+    var byCat = {}, byProd = {}, totalRev = 0;
+    inMonth.forEach(function (x) {
+      var rev = x.qty * x.price;
+      totalRev += rev;
+      var c = byCat[x.cat] || (byCat[x.cat] = { qty: 0, rev: 0 });
+      c.qty += x.qty; c.rev += rev;
+      var p = byProd[x.product] || (byProd[x.product] = { name: x.product, cat: x.cat, qty: 0, rev: 0 });
+      p.qty += x.qty; p.rev += rev;
+    });
+    var cats = Object.keys(byCat).sort(function (a, b) {
+      var ia = CAT_ORDER_.indexOf(a), ib = CAT_ORDER_.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+    });
+    prod.getRange('A1').setValue('What sold — ' + monthName_(monthKey)).setFontSize(14).setFontWeight('bold');
+    prod.getRange('A2').setValue('Paid items only (comps excluded).').setFontStyle('italic');
+    var cRow = 4;
+    var cRows = [['Category', 'Items sold', 'Sales', '% of sales']].concat(cats.map(function (k) {
+      return [k, byCat[k].qty, byCat[k].rev, totalRev > 0 ? byCat[k].rev / totalRev : 0];
+    }));
+    cRows.push(['Total', inMonth.reduce(function (a, x) { return a + x.qty; }, 0), totalRev, totalRev > 0 ? 1 : 0]);
+    prod.getRange(cRow, 1, cRows.length, 4).setValues(cRows);
+    prod.getRange(cRow, 1, 1, 4).setFontWeight('bold');
+    prod.getRange(cRow + cRows.length - 1, 1, 1, 4).setFontWeight('bold');
+    prod.getRange(cRow + 1, 3, cRows.length - 1, 1).setNumberFormat(MONEY_FMT_);
+    prod.getRange(cRow + 1, 4, cRows.length - 1, 1).setNumberFormat('0%');
+
+    var tRow = cRow + cRows.length + 3;
+    var top = Object.keys(byProd).map(function (k) { return byProd[k]; })
+      .sort(function (a, b) { return b.qty - a.qty || b.rev - a.rev; }).slice(0, 25);
+    var tRows = [['Rank', 'Product', 'Category', 'Qty sold', 'Sales']].concat(top.map(function (p, i) { return [i + 1, p.name, p.cat, p.qty, p.rev]; }));
+    prod.getRange(tRow - 1, 1).setValue('Top 25 products — ' + monthName_(monthKey)).setFontWeight('bold');
+    prod.getRange(tRow, 1, tRows.length, 5).setValues(tRows);
+    prod.getRange(tRow, 1, 1, 5).setFontWeight('bold');
+    if (top.length) prod.getRange(tRow + 1, 5, top.length, 1).setNumberFormat(MONEY_FMT_);
+    prod.autoResizeColumns(1, 5);
+    SpreadsheetApp.flush();
+
+    // ---- Charts ----
+    var sId = sum.getSheetId(), pId = prod.getSheetId();
+    var col = function (sheetId, r0, n, c) { return { sheetId: sheetId, startRowIndex: r0 - 1, endRowIndex: r0 - 1 + n, startColumnIndex: c - 1, endColumnIndex: c }; };
+    var requests = [
+      columnChart_(sId, 'Monthly sales — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 2)], { labels: true, anchorRow: 2, anchorCol: 9 }),
+      columnChart_(sId, 'Daily sales — ' + monthName_(monthKey), col(sId, dRow, nDays + 1, 1), [col(sId, dRow, nDays + 1, 2)], { anchorRow: 22, anchorCol: 9 }),
+      columnChart_(sId, 'Cash vs. card share of payments — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 6), col(sId, mRow, 13, 7)], { labels: true, stacked: 'PERCENT_STACKED', legend: 'BOTTOM_LEGEND', anchorRow: 42, anchorCol: 9 }),
+    ];
+    if (cats.length) {
+      requests.push({ addChart: { chart: {
+        spec: { title: 'Sales by category — ' + monthName_(monthKey), pieChart: { legendPosition: 'RIGHT_LEGEND', domain: { sourceRange: { sources: [col(pId, cRow + 1, cats.length, 1)] } }, series: { sourceRange: { sources: [col(pId, cRow + 1, cats.length, 3)] } } } },
+        position: { overlayPosition: { anchorCell: { sheetId: pId, rowIndex: 2, columnIndex: 6 }, widthPixels: 520, heightPixels: 320 } },
+      } } });
+      requests.push(columnChart_(pId, 'Sales by category — ' + monthName_(monthKey), col(pId, cRow, cats.length + 1, 1), [col(pId, cRow, cats.length + 1, 3)], { labels: true, anchorRow: 20, anchorCol: 6, width: 520 }));
+    }
+    Sheets.Spreadsheets.batchUpdate({ requests: requests }, ssId);
+    SpreadsheetApp.flush();
+
+    var resp = UrlFetchApp.fetch('https://docs.google.com/spreadsheets/d/' + ssId + '/export?format=xlsx', {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true,
+    });
+    if (resp.getResponseCode() !== 200) throw new Error('Excel export failed (HTTP ' + resp.getResponseCode() + ')');
+    return {
+      blob: resp.getBlob().setName('VFW-Canteen-Sales-' + monthKey + '.xlsx'),
+      headline: { sales: cur.sales, cash: cur.cash, card: cur.card, book: cur.book, cashPct: cashPct(cur), daysOpen: daysOpen },
+    };
+  } finally {
+    DriveApp.getFileById(ssId).setTrashed(true);
+  }
+}
+
+// Ranges include their header row (headerCount: 1), which names the series.
+// Percent-stacked charts read the 0-1 values as shares, and their labels
+// show those cells' % formatting.
+function columnChart_(sheetId, title, domain, series, o) {
+  return { addChart: { chart: {
+    spec: {
+      title: title,
+      basicChart: {
+        chartType: 'COLUMN', headerCount: 1,
+        legendPosition: o.legend || 'NO_LEGEND',
+        stackedType: o.stacked || 'NOT_STACKED',
+        axis: [{ position: 'BOTTOM_AXIS' }, { position: 'LEFT_AXIS' }],
+        domains: [{ domain: { sourceRange: { sources: [domain] } } }],
+        series: series.map(function (s) {
+          var out = { series: { sourceRange: { sources: [s] } }, targetAxis: 'LEFT_AXIS' };
+          if (o.labels) out.dataLabel = { type: 'DATA', placement: o.stacked ? 'CENTER' : 'OUTSIDE_END' };
+          return out;
+        }),
+      },
+    },
+    position: { overlayPosition: { anchorCell: { sheetId: sheetId, rowIndex: o.anchorRow, columnIndex: o.anchorCol }, widthPixels: o.width || 760, heightPixels: 340 } },
+  } } };
 }

@@ -29,6 +29,19 @@ Apps Script deployments are versioned — editing `Code.gs` in the editor does *
 
 If you already had a deployment running before this file mentioned the Products/pull support: paste the updated `Code.gs` in and deploy a new version as above. **Delete the existing "Close-out" tab first** (right-click its tab at the bottom → Delete) before the next day closes — this version adds a `DateISO` column, and since Sheets only writes headers to a brand-new tab, appending to the *old* Close-out tab's headers would push every column one to the right and misalign everything after it. Sales and Book aren't affected and don't need to be recreated.
 
+## Monthly sales report (Excel by email)
+
+The script can build an Excel report (monthly and daily sales charts, cash vs. card share, sales by category, top 25 products — no customer names) and email it. It needs a few extra permissions and one Google service turned on. Do this once, after pasting in the updated `Code.gs`:
+
+1. **Turn on the Sheets API service.** In the Apps Script editor, click **Services** (the **+** next to "Services" in the left sidebar) → pick **Google Sheets API** → **Add**. Leave the identifier as `Sheets`.
+2. **Grant the new permissions.** In the function dropdown at the top of the editor, pick **authorizeReport**, then click **Run**. Google will ask you to approve sending email and creating files in your Drive. Approve. It sends nothing; it just checks access. The log should say "Sheets API service: enabled".
+3. **Deploy a new version** (see "If you ever change the script" below). Same URL, so nothing changes on the tablet.
+4. **Add recipients in the app.** Admin → **Monthly sales report** → enter email addresses → **Save recipients**. Use **Send report now** to send a test.
+
+The report goes out from the Google account that owns the script. It sends automatically when the last calendar day of a month is closed out. If the bar was closed that day, it sends on the first close of the following month. You can always send any of the last 12 months by hand from Admin.
+
+While building the report, the script creates a temporary spreadsheet in your Drive, exports it, and moves it to the trash. You may see "VFW Canteen report …" files in your Drive trash.
+
 ## Restoring data onto a tablet
 
 Admin → Google Sheets sync has a **Restore from Google Sheet** button. It pulls everything currently in the Sheet and replaces the tablet's local data with it — meant for setting up a replacement/reformatted tablet, or for resetting local data after deliberately clearing the Sheet (e.g. wiping beta-test data before going live). It's one-time and destructive to whatever's currently on the tablet, so it asks for confirmation first.
