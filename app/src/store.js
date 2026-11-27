@@ -239,6 +239,30 @@ class PosStore {
     });
   }
 
+  // Comp (or un-comp) one drink per click: moves a single unit to a comped
+  // line, merging into a matching one so repeat clicks read "2 × Bud Light
+  // (comp)" instead of adding a row each time. Round-linked lines are always
+  // single drinks and just toggle.
+  compOne(tabId, lineId) {
+    this.mut((db) => {
+      const t = db.tabs.find((x) => x.id === tabId); if (!t) return;
+      const ln = t.items.find((i) => i.id === lineId); if (!ln || ln.covered) return;
+      const toComp = !ln.comp;
+      if (ln.linkId || ln.selfRound) { ln.comp = toComp; return; }
+      const forName = ln.forName || '';
+      const twin = t.items.find((o) => o !== ln && o.prodId === ln.prodId && !!o.comp === toComp && !o.covered && !o.linkId && !o.selfRound && (o.forName || '') === forName);
+      if (ln.qty > 1) {
+        ln.qty--;
+        if (twin) twin.qty++; else t.items.push({ id: this.uid(), prodId: ln.prodId, name: ln.name, price: ln.price, qty: 1, comp: toComp, forName });
+      } else if (twin) {
+        twin.qty++;
+        t.items = t.items.filter((o) => o !== ln);
+      } else {
+        ln.comp = toComp;
+      }
+    });
+  }
+
   lastDrinkOf(t) { return [...t.items].reverse().find((i) => !i.covered && !i.comp) || null; }
 
   // bookAdj: <0 = that much of the customer's book credit used toward this
@@ -596,7 +620,7 @@ function renderVals() {
         return {
           qty: i.qty, name: i.name, hasNote: !!note, note,
           noteCol: locked ? '#7a5c12' : 'var(--color-neutral-600)',
-          comped: i.comp, compLabel: i.comp ? 'Un-comp' : 'Comp',
+          comped: i.comp, compLabel: (i.comp ? 'Un-comp' : 'Comp') + (i.qty > 1 && !i.linkId && !i.selfRound ? ' 1' : ''),
           line: i.comp || i.covered ? fmt(0) : fmt(i.price * i.qty),
           canQty: !locked, locked,
           canComp: !i.covered, canTransfer: !i.covered,
@@ -612,7 +636,7 @@ function renderVals() {
           }),
           dec: () => { if (i.qty > 1) store.mut(() => { i.qty--; }); else store.removeLine(activeTab.id, i.id); },
           del: () => store.removeLine(activeTab.id, i.id),
-          comp: () => store.mut(() => { i.comp = !i.comp; }),
+          comp: () => store.compOne(activeTab.id, i.id),
           transfer: () => set({ dlg: { kind: 'transfer', lineId: i.id, n: 1 } }),
           applyRound: () => store.applyRound(activeTab.id, i.id),
         };
