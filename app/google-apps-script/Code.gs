@@ -306,7 +306,9 @@ function buildReport_(monthKey) {
     sum.getRange(mRow - 1, 1).setValue('Last 12 months').setFontWeight('bold');
     sum.getRange(mRow, 1, mRows.length, 7).setValues(mRows);
     sum.getRange(mRow, 1, 1, 7).setFontWeight('bold');
-    sum.getRange(mRow + 1, 2, 12, 4).setNumberFormat(MONEY_FMT_);
+    // Whole dollars: the chart's bar labels take this cell format, and cents
+    // just clutter them.
+    sum.getRange(mRow + 1, 2, 12, 4).setNumberFormat('$#,##0');
     sum.getRange(mRow + 1, 6, 12, 2).setNumberFormat('0%');
 
     var dRow = mRow + mRows.length + 3;
@@ -348,7 +350,7 @@ function buildReport_(monthKey) {
     prod.getRange(cRow, 1, cRows.length, 4).setValues(cRows);
     prod.getRange(cRow, 1, 1, 4).setFontWeight('bold');
     prod.getRange(cRow + cRows.length - 1, 1, 1, 4).setFontWeight('bold');
-    prod.getRange(cRow + 1, 3, cRows.length - 1, 1).setNumberFormat(MONEY_FMT_);
+    prod.getRange(cRow + 1, 3, cRows.length - 1, 1).setNumberFormat('$#,##0');
     prod.getRange(cRow + 1, 4, cRows.length - 1, 1).setNumberFormat('0%');
 
     var tRow = cRow + cRows.length + 3;
