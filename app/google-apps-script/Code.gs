@@ -152,7 +152,8 @@ function doGet() {
 var MONTHS_ = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 var DOW_ = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 var CAT_ORDER_ = ['Beer', 'Liquor', 'Wine', 'Soda', 'Food'];
-var MONEY_FMT_ = '$#,##0.00';
+var MONEY_FMT_ = '$#,##0'; // whole dollars everywhere; chart labels inherit this
+var CHART_ROWS_ = 18;      // rows reserved under a table for one 340px-tall chart
 
 // Run this once from the editor after pasting in the new code, so Google asks
 // for the extra permissions the report needs (send email, create/export a
@@ -255,7 +256,7 @@ function sendReport_(monthKey, recipients) {
   return to;
 }
 
-function money_(n) { return '$' + (Math.round(n * 100) / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+function money_(n) { return '$' + String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
 
 function buildReport_(monthKey) {
   if (typeof Sheets === 'undefined') throw new Error('The Google Sheets API service is not enabled in Apps Script (Services → + → Google Sheets API). See SETUP.md.');
@@ -306,12 +307,16 @@ function buildReport_(monthKey) {
     sum.getRange(mRow - 1, 1).setValue('Last 12 months').setFontWeight('bold');
     sum.getRange(mRow, 1, mRows.length, 7).setValues(mRows);
     sum.getRange(mRow, 1, 1, 7).setFontWeight('bold');
-    // Whole dollars: the chart's bar labels take this cell format, and cents
-    // just clutter them.
-    sum.getRange(mRow + 1, 2, 12, 4).setNumberFormat('$#,##0');
+    sum.getRange(mRow + 1, 2, 12, 4).setNumberFormat(MONEY_FMT_);
     sum.getRange(mRow + 1, 6, 12, 2).setNumberFormat('0%');
 
-    var dRow = mRow + mRows.length + 3;
+    // Each chart sits directly under the table it's drawn from: the 12-month
+    // table gets the sales chart and the cash/card chart, then the daily table
+    // and its chart.
+    // (Chart anchors are 0-based row indexes; table rows here are 1-based.)
+    var mChartRow = mRow + mRows.length + 1;
+    var cashChartRow = mChartRow + CHART_ROWS_;
+    var dRow = cashChartRow + CHART_ROWS_ + 3;
     var nDays = daysIn_(monthKey), dRows = [['Day', 'Sales']];
     for (var i = 1; i <= nDays; i++) {
       var iso = monthKey + '-' + (i < 10 ? '0' : '') + i;
@@ -350,7 +355,7 @@ function buildReport_(monthKey) {
     prod.getRange(cRow, 1, cRows.length, 4).setValues(cRows);
     prod.getRange(cRow, 1, 1, 4).setFontWeight('bold');
     prod.getRange(cRow + cRows.length - 1, 1, 1, 4).setFontWeight('bold');
-    prod.getRange(cRow + 1, 3, cRows.length - 1, 1).setNumberFormat('$#,##0');
+    prod.getRange(cRow + 1, 3, cRows.length - 1, 1).setNumberFormat(MONEY_FMT_);
     prod.getRange(cRow + 1, 4, cRows.length - 1, 1).setNumberFormat('0%');
 
     var tRow = cRow + cRows.length + 3;
@@ -368,9 +373,9 @@ function buildReport_(monthKey) {
     var sId = sum.getSheetId(), pId = prod.getSheetId();
     var col = function (sheetId, r0, n, c) { return { sheetId: sheetId, startRowIndex: r0 - 1, endRowIndex: r0 - 1 + n, startColumnIndex: c - 1, endColumnIndex: c }; };
     var requests = [
-      columnChart_(sId, 'Monthly sales — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 2)], { labels: true, anchorRow: 2, anchorCol: 9 }),
-      columnChart_(sId, 'Daily sales — ' + monthName_(monthKey), col(sId, dRow, nDays + 1, 1), [col(sId, dRow, nDays + 1, 2)], { anchorRow: 22, anchorCol: 9 }),
-      columnChart_(sId, 'Cash vs. card share of payments — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 6), col(sId, mRow, 13, 7)], { labels: true, stacked: 'PERCENT_STACKED', legend: 'BOTTOM_LEGEND', anchorRow: 42, anchorCol: 9 }),
+      columnChart_(sId, 'Monthly sales — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 2)], { labels: true, anchorRow: mChartRow, anchorCol: 0 }),
+      columnChart_(sId, 'Cash vs. card share of payments — last 12 months', col(sId, mRow, 13, 1), [col(sId, mRow, 13, 6), col(sId, mRow, 13, 7)], { labels: true, stacked: 'PERCENT_STACKED', legend: 'BOTTOM_LEGEND', anchorRow: cashChartRow, anchorCol: 0 }),
+      columnChart_(sId, 'Daily sales — ' + monthName_(monthKey), col(sId, dRow, nDays + 1, 1), [col(sId, dRow, nDays + 1, 2)], { anchorRow: dRow + nDays + 1, anchorCol: 0 }),
     ];
     if (cats.length) {
       requests.push({ addChart: { chart: {
