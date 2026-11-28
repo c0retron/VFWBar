@@ -54,6 +54,9 @@ const reportMonths = (() => {
   return out;
 })();
 const reportMonth = ref(reportMonths[0].key);
+// Stamped at build time (vite.config.js) so you can tell which APK is installed.
+const appBuild = typeof __APP_BUILD__ !== 'undefined' ? __APP_BUILD__ : 'dev';
+
 async function sendReportNow() {
   reportSending.value = true;
   reportStatus.value = 'Building and emailing the report — this can take up to a minute…';
@@ -61,7 +64,12 @@ async function sendReportNow() {
     const res = await sendReport(reportMonth.value);
     reportStatus.value = 'Sent the ' + reportMonth.value + ' report to ' + (res.sentTo || []).join(', ') + '.';
   } catch (err) {
-    reportStatus.value = 'Send failed: ' + (err.message || err);
+    const msg = String(err.message || err);
+    // The /exec URL serves the last *deployed* version of Code.gs, not the
+    // last saved one, so this means the new code was never deployed.
+    reportStatus.value = /unknown type/i.test(msg)
+      ? 'Send failed: the Google script is still running an old version. In Apps Script: Deploy → Manage deployments → pencil → Version: New version → Deploy.'
+      : 'Send failed: ' + msg;
   } finally {
     reportSending.value = false;
   }
@@ -551,6 +559,7 @@ const syncStatusLabel = computed(() => {
     </div>
     <div style="flex:none;width:320px;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:var(--space-3);border-left:1.5px solid var(--color-divider);padding-left:var(--space-4)">
       <h6 style="margin:0;color:var(--color-accent-700)">Settings</h6>
+      <div style="font-size:12px;color:var(--color-neutral-600);margin-top:calc(-1 * var(--space-2))">App build {{ appBuild }}</div>
       <div class="field">
         <label>Till change target</label>
         <input class="input" type="number" step="25" min="50" :value="vm.tillVal" @change="vm.onTill" style="min-height:44px">

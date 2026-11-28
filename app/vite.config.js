@@ -16,6 +16,11 @@ export default defineConfig({
       targets: ['Android >= 4.4', 'iOS >= 9', 'last 4 versions', 'not dead'],
     }),
   ],
+  // Shown under Admin → Settings so you can check which APK is installed.
+  define: {
+    // Pacific time: the build runs in WSL, which is often set to UTC.
+    __APP_BUILD__: JSON.stringify(new Date().toLocaleString('sv-SE', { timeZone: 'America/Los_Angeles', hour12: false }).slice(0, 16)),
+  },
   build: {
     outDir: 'dist',
   },
